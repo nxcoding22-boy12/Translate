@@ -1,8 +1,7 @@
 import asyncio
-import os
 import tempfile
 from pathlib import Path
-from typing import List
+from typing import Awaitable, Callable, List
 
 from aiogram import Bot
 from aiogram.types import FSInputFile
@@ -43,7 +42,6 @@ def extract_text_from_file(file_path: Path) -> str:
 
 
 async def translate_text_chunk(text: str, target_lang: str) -> str:
-    # Yahan apni translation API (OpenAI, Gemini, DeepL, etc.) jodein
     await asyncio.sleep(0.05)
     return f"[{target_lang.upper()}]\n{text}"
 
@@ -72,7 +70,13 @@ def split_translated_text(text: str, split_size: str) -> List[str]:
     return parts or [text]
 
 
-def write_output_file(content: str, out_format: str, out_path: Path, title: str) -> Path:
+def write_output_file(
+    content: str,
+    out_format: str,
+    out_path: Path,
+    title: str,
+    lang: str = "hi",
+) -> Path:
     fmt = out_format.lower()
     if fmt == "txt":
         target = out_path.with_suffix(".txt")
@@ -91,8 +95,8 @@ def write_output_file(content: str, out_format: str, out_path: Path, title: str)
         target = out_path.with_suffix(".epub")
         book = epub.EpubBook()
         book.set_title(title)
-        book.set_language("hi")
-        chapter = epub.EpubHtml(title=title, file_name="chap_01.xhtml", lang="hi")
+        book.set_language(lang)
+        chapter = epub.EpubHtml(title=title, file_name="chap_01.xhtml", lang=lang)
         html_body = "".join(f"<p>{line}</p>" for line in content.splitlines() if line.strip())
         chapter.content = f"<html><body>{html_body}</body></html>"
         book.add_item(chapter)
@@ -106,7 +110,12 @@ def write_output_file(content: str, out_format: str, out_path: Path, title: str)
     raise ValueError(f"Unsupported output format: {fmt}")
 
 
-async def process_job(bot: Bot, telegram_file_id: str, job) -> None:
+async def process_job(
+    bot: Bot,
+    telegram_file_id: str,
+    job,
+    translate_fn: Callable[[str, str], Awaitable[str]] = translate_text_chunk,
+) -> None:
     await bot.send_message(job.user_id, f"Job **#{job.job_id}** shuru ho gayi hai...", parse_mode="Markdown")
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -116,7 +125,7 @@ async def process_job(bot: Bot, telegram_file_id: str, job) -> None:
         await bot.download_file(tg_file.file_path, destination=str(in_path))
 
         raw_text = extract_text_from_file(in_path)
-        translated_full = await translate_text_chunk(raw_text, job.target_lang)
+        translated_full = await translate_fn(raw_text, job.target_lang)
         chunks = split_translated_text(translated_full, job.split_size)
 
         stem = Path(job.file_name).stem
@@ -127,10 +136,11 @@ async def process_job(bot: Bot, telegram_file_id: str, job) -> None:
                 out_format=job.output_format,
                 out_path=tmp / f"{stem}_{job.target_lang}{suffix}",
                 title=f"{stem}{suffix}",
+                lang=job.target_lang,
             )
             await bot.send_document(
                 chat_id=job.user_id,
                 document=FSInputFile(str(out_file)),
                 caption=f"#{job.job_id} — Part {idx}/{len(chunks)} ({job.output_format.upper()})",
-            )
-          
+    )
+            
