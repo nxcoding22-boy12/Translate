@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import List
@@ -15,10 +16,18 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-DEFAULT_LANG = os.getenv("DEFAULT_TARGET_LANG", "Hindi")
+BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
+DEFAULT_LANG = os.getenv("DEFAULT_TARGET_LANG", "Hindi").strip() or "Hindi"
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(15 * 1024 * 1024)))  # 15 MB
+
+if not BOT_TOKEN:
+    print("ERROR: TELEGRAM_BOT_TOKEN set nahi hai. Railway Variables mein add karein.", file=sys.stderr)
+    sys.exit(1)
+
+if not OPENAI_API_KEY:
+    print("ERROR: OPENAI_API_KEY set nahi hai. Railway Variables mein add karein.", file=sys.stderr)
+    sys.exit(1)
 
 SUPPORTED_EXTS = {".txt", ".md", ".srt", ".vtt", ".csv", ".json", ".html", ".log"}
 
@@ -33,6 +42,8 @@ def split_text_chunks(text: str, max_chars: int = 3500) -> List[str]:
     current = ""
 
     for block in blocks:
+        if not block:
+            continue
         if len(current) + len(block) <= max_chars:
             current += block
         else:
@@ -41,7 +52,6 @@ def split_text_chunks(text: str, max_chars: int = 3500) -> List[str]:
             if len(block) <= max_chars:
                 current = block
             else:
-                # Bahut lambi single line ko hard split karo
                 for i in range(0, len(block), max_chars):
                     chunks.append(block[i : i + max_chars])
                 current = ""
@@ -49,6 +59,14 @@ def split_text_chunks(text: str, max_chars: int = 3500) -> List[str]:
     if current.strip():
         chunks.append(current)
     return chunks
+
+
+def strip_code_fences(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```$", "", cleaned)
+    return cleaned
 
 
 def translate_chunk_sync(chunk: str, target_lang: str, ext: str) -> str:
@@ -74,12 +92,12 @@ def translate_chunk_sync(chunk: str, target_lang: str, ext: str) -> str:
             {"role": "user", "content": chunk},
         ],
     )
-    return resp.choices[0].message.content or ""
+    content = resp.choices[0].message.content or ""
+    return strip_code_fences(content)
 
 
 def parse_target_lang(caption: str | None, user_id: int, user_langs: dict) -> str:
     if caption:
-        # Caption mein "/hi" ya "Hindi" ya "English" likha ho toh wahi use karo
         cleaned = caption.strip()
         if cleaned.startswith("/"):
             cleaned = cleaned[1:].strip()
@@ -89,6 +107,8 @@ def parse_target_lang(caption: str | None, user_id: int, user_langs: dict) -> st
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
     await update.message.reply_text(
         "File Translate Bot ready hai!\n\n"
         "• Koi bhi text/subtitle/data file (.txt, .md, .srt, .vtt, .csv, .json, .html, .log) bhejein.\n"
@@ -98,6 +118,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_user:
+        return
     user_langs = context.bot_data.setdefault("user_langs", {})
     if not context.args:
         current = user_langs.get(update.effective_user.id, DEFAULT_LANG)
@@ -111,7 +133,7 @@ async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     doc = msg.document if msg else None
-    if not doc:
+    if not msg or not doc or not update.effective_user:
         return
 
     filename = doc.file_name or "file.txt"
@@ -158,7 +180,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 part = await asyncio.to_thread(translate_chunk_sync, chunk, target_lang, ext)
                 translated_chunks.append(part)
 
-            final_text = "\n\n".join(translated_chunks) if ext == ".txt" and len(chunks) > 1 else "".join(translated_chunks)
+            final_text = "\n\n".join(translated_chunks)
             out_path.write_text(final_text, encoding="utf-8")
 
             with out_path.open("rb") as f_out:
